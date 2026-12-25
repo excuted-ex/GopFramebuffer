@@ -566,6 +566,7 @@ int main() {
     assert(gB.reserveCalls == 2); // 1x reserve(prepCount=1) before fence + 1x release(0) after flip!
     assert(d.latchRequest == &req4 && d.armLatchCalls == 1);
     assert(state.pendingHasCounter && state.pendingStartCounter == 100);
+    state.frameCounterAlive = true; /* existing Case A-C assert proven-counter (safe) semantics */
 
     /* Simulate real latchTick() with CMD-mode frameCounter + CTL_FLUSH ordering (no double-pollLatched wipe!). */
     const unsigned pollBefore = gB.pollLatchedCalls;
@@ -593,6 +594,30 @@ int main() {
     assert(gB.shownKeys[0] == 0xb0000000ULL);
     assert(d.latchRequest == nullptr && !d.transferred);
     assert(d.shownSlot == state.shownSlots[0]);
+
+    /* Case D: fuxi frozen TEAR counter (never observed advancing) -> pollLatched() alone must
+       complete the latch once CTL_FLUSH clears, without waiting for the 50 ms late timeout,
+       and must still only call pollLatched() once for the completed latch. */
+    auto reqFrozen = makeMlReq(lSurfs, sRects, dRects, 0x8000000fU, 0x80000001U, 0xff112233U);
+    assert(d.validateSwapMultiLayer(&reqFrozen));
+    state.frameCounterAlive = false;
+    gB.fc = 101; // frozen: stays equal to pendingStartCounter
+    gB.ctlFlushReg = 1u; // not yet latched
+    assert(d.kickOnceMultiLayer(&reqFrozen));
+    assert(d.latchRequest == &reqFrozen && state.pendingHasCounter && state.pendingStartCounter == 101);
+    const unsigned frozenPollsBefore = gB.pollLatchedCalls;
+    const unsigned frozenTrueBefore = gB.pollLatchedTrueCalls;
+    gNowUs += 1000;
+    d.latchTick(); // pollLatched sees pending CTL_FLUSH -> false, stays pending
+    assert(gB.pollLatchedCalls == frozenPollsBefore + 1 && gB.pollLatchedTrueCalls == frozenTrueBefore);
+    assert(d.latchRequest == &reqFrozen && gB.armedKeys[0] != 0u);
+    gB.ctlFlushReg = 0u; // real TE latched, counter still frozen
+    gNowUs += 1000;
+    d.latchTick(); // pollLatched true exactly once -> retires despite unchanged counter
+    assert(gB.pollLatchedTrueCalls == frozenTrueBefore + 1);
+    assert(d.latchRequest == nullptr && !d.transferred);
+    assert(gB.shownKeys[0] != 0u && gB.armedKeys[0] == 0u);
+    assert(!state.frameCounterAlive); // still unproven, next latch keeps the safe fallback
 
     /* 6. Disable layers 2..3 (surfaces[2]=surfaces[3]=nullptr) and verify cursor/layer-1-only update
           MUST still wait for hardware CTL_FLUSH latch before retiring (no mid-frame CTL_0/pendingFlushMask race)! */

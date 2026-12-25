@@ -768,6 +768,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         uint32_t valBackground;
         uint32_t lastFrameCounter;
         bool haveFrameCounter;
+        bool frameCounterAlive;   // observed advancing at least once (guards frozen fuxi TEAR counters)
         bool pendingHasCounter;
         uint32_t pendingStartCounter;
         uint32_t pendingActiveCount;
@@ -2200,6 +2201,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint32_t flush=mdp?mdp[kCtlFlush/4]:0u;
         const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
         bool counterPending=false;
+        bool counterAlive=ml && ml->frameCounterAlive;
         if(ml && ml->pendingHasCounter && nativeDpuBackendHasV2(ops) && ops->frameCounter) {
             const uint32_t fcNow=ops->frameCounter(ops->context);
             if(fcNow && fcNow==ml->pendingStartCounter) {
@@ -2207,17 +2209,30 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             } else if(fcNow) {
                 ml->lastFrameCounter=fcNow;
                 ml->haveFrameCounter=true;
+                ml->frameCounterAlive=true;
+                counterAlive=true;
             }
         }
+        // Some fuxi UEFI images leave INTF_1 TEAR_CHECK enabled without a ticking
+        // rd_ptr_frame_count while CTL_FLUSH still latches on every real TE. Until the
+        // counter has demonstrably advanced, trust pollLatched(); a true return completes
+        // the latch in this same tick, so it is still never polled twice. Once alive, the
+        // strict counter guard stays active; a counter that later freezes for two panel
+        // frames falls back to pollLatched() as well.
+        if(counterPending && ml && counterAlive && ns>=25000000ull) {
+            ml->frameCounterAlive=false;
+            counterAlive=false;
+        }
+        const bool counterGuard=counterPending && ml && counterAlive;
         // Check frameCounter BEFORE calling ops->pollLatched() so pollLatched() never runs a
         // second time after returning true (which would zero armedKeys into shownKeys and fire
         // scanoutReleased() prematurely while the frame is still being scanned out).
-        bool pending=counterPending;
-        if(!counterPending || late) {
+        bool pending=counterGuard;
+        if(!counterGuard || late) {
             if(backendActive && ops && ops->pollLatched) {
                 uint64_t backendConfirm=0;
-                pending=!ops->pollLatched(ops->context,&backendConfirm) || counterPending;
-            } else if(!counterPending) {
+                pending=!ops->pollLatched(ops->context,&backendConfirm) || counterGuard;
+            } else if(!counterGuard) {
                 pending=(flush&0x3)!=0;
             }
         }
